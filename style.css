@@ -1,0 +1,385 @@
+const API = ""; // тот же домен, что и сайт
+
+let state = {
+  token: localStorage.getItem("frxgrum_token") || null,
+  me: null,
+  chats: [],
+  activeChatId: null,
+  ws: null,
+  selectedGroupMembers: [],
+};
+
+function authHeaders(extra = {}) {
+  return { Authorization: `Bearer ${state.token}`, ...extra };
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(API + path, {
+    ...opts,
+    headers: { "Content-Type": "application/json", ...authHeaders(), ...(opts.headers || {}) },
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Ошибка" }));
+    throw new Error(err.detail || "Ошибка запроса");
+  }
+  return res.json();
+}
+
+function colorFor(id) {
+  const colors = ["#7c6cff", "#ff7a7a", "#4cd3a5", "#ffb648", "#4ea3ff", "#e36bff"];
+  return colors[id % colors.length];
+}
+
+function initials(name) {
+  return (name || "?").trim().slice(0, 2).toUpperCase();
+}
+
+function avatarHtml(user, size = "") {
+  const color = user.avatar_color || colorFor(user.id || 0);
+  return `<div class="avatar ${size}" style="background:${color}">${initials(user.display_name)}</div>`;
+}
+
+function premiumStar(user) {
+  return user.is_premium ? `<span class="premium-star">★</span>` : "";
+}
+
+// ---------------- AUTH ----------------
+
+document.querySelectorAll(".auth-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    document.querySelectorAll(".auth-tab").forEach((t) => t.classList.remove("active"));
+    tab.classList.add("active");
+    const isLogin = tab.dataset.tab === "login";
+    document.getElementById("login-form").style.display = isLogin ? "flex" : "none";
+    document.getElementById("register-form").style.display = isLogin ? "none" : "flex";
+  });
+});
+
+document.getElementById("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const username = document.getElementById("login-username").value;
+  const password = document.getElementById("login-password").value;
+  try {
+    const data = await api("/api/login", { method: "POST", body: JSON.stringify({ username, password }) });
+    onAuthSuccess(data);
+  } catch (err) {
+    document.getElementById("login-error").textContent = err.message;
+  }
+});
+
+document.getElementById("register-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const username = document.getElementById("reg-username").value;
+  const display_name = document.getElementById("reg-display").value;
+  const password = document.getElementById("reg-password").value;
+  try {
+    const data = await api("/api/register", { method: "POST", body: JSON.stringify({ username, display_name, password }) });
+    onAuthSuccess(data);
+  } catch (err) {
+    document.getElementById("reg-error").textContent = err.message;
+  }
+});
+
+function onAuthSuccess(data) {
+  state.token = data.token;
+  state.me = data.user;
+  localStorage.setItem("frxgrum_token", data.token);
+  showApp();
+}
+
+function showApp() {
+  document.getElementById("auth-screen").style.display = "none";
+  document.getElementById("app").style.display = "flex";
+  document.getElementById("me-info").innerHTML = `${avatarHtml(state.me, "sm")} <span>${state.me.display_name} ${premiumStar(state.me)}</span>`;
+  loadChats();
+}
+
+async function tryAutoLogin() {
+  if (!state.token) return;
+  try {
+    state.me = await api("/api/me");
+    showApp();
+  } catch {
+    state.token = null;
+    localStorage.removeItem("frxgrum_token");
+  }
+}
+
+// ---------------- CHATS ----------------
+
+async function loadChats() {
+  state.chats = await api("/api/chats");
+  renderChatList();
+}
+
+function renderChatList() {
+  const list = document.getElementById("chat-list");
+  list.innerHTML = "";
+  state.chats.forEach((chat) => {
+    const div = document.createElement("div");
+    div.className = "chat-item" + (chat.id === state.activeChatId ? " active" : "");
+    const avatarUser = chat.type === "dm" && chat.other_user ? chat.other_user : { id: chat.id, display_name: chat.name || "Группа" };
+    let lastText = "Нет сообщений";
+    if (chat.last_message) {
+      lastText = chat.last_message.msg_type === "voice" ? "🎙️ Голосовое сообщение" : chat.last_message.content;
+    }
+    div.innerHTML = `
+      ${avatarHtml(avatarUser)}
+      <div class="chat-item-text">
+        <div class="chat-item-title">${chat.title} ${chat.type === "dm" && chat.other_user ? premiumStar(chat.other_user) : ""}</div>
+        <div class="chat-item-last">${lastText}</div>
+      </div>`;
+    div.addEventListener("click", () => openChat(chat));
+    list.appendChild(div);
+  });
+}
+
+async function openChat(chat) {
+  state.activeChatId = chat.id;
+  renderChatList();
+  document.getElementById("empty-state").style.display = "none";
+  document.getElementById("chat-view").style.display = "flex";
+  document.getElementById("chat-title").textContent = chat.title;
+  document.getElementById("profile-panel").style.display = "none";
+
+  const msgs = await api(`/api/chats/${chat.id}/messages`);
+  renderMessages(msgs);
+  connectWs(chat.id);
+
+  document.getElementById("chat-info-btn").onclick = () => openProfile(chat);
+}
+
+function renderMessages(msgs) {
+  const box = document.getElementById("messages");
+  box.innerHTML = "";
+  msgs.forEach(addMessageToDom);
+  box.scrollTop = box.scrollHeight;
+}
+
+function addMessageToDom(msg) {
+  const box = document.getElementById("messages");
+  const isMe = msg.sender_id === state.me.id;
+  const row = document.createElement("div");
+  row.className = "msg-row " + (isMe ? "me" : "other");
+  const time = new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  let bubbleInner;
+  if (msg.msg_type === "voice") {
+    bubbleInner = `<div class="voice-bubble"><button onclick="playVoice('${msg.file_path}')">▶</button><span>Голосовое сообщение</span></div>`;
+  } else {
+    bubbleInner = escapeHtml(msg.content);
+  }
+
+  row.innerHTML = `
+    ${!isMe ? `<div class="msg-sender">${msg.sender_name}</div>` : ""}
+    <div class="bubble">${bubbleInner}</div>
+    <div class="msg-time">${time}</div>`;
+  box.appendChild(row);
+  box.scrollTop = box.scrollHeight;
+}
+
+function escapeHtml(str) {
+  const div = document.createElement("div");
+  div.textContent = str || "";
+  return div.innerHTML;
+}
+
+function playVoice(filename) {
+  const player = document.getElementById("voice-player");
+  player.src = `/api/voice/${filename}`;
+  player.play();
+}
+
+function connectWs(chatId) {
+  if (state.ws) state.ws.close();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  state.ws = new WebSocket(`${proto}://${location.host}/ws/${chatId}?token=${state.token}`);
+  state.ws.onmessage = (event) => {
+    const payload = JSON.parse(event.data);
+    if (payload.type === "message" && state.activeChatId === chatId) {
+      addMessageToDom(payload.data);
+    }
+    loadChats();
+  };
+}
+
+// ---------------- SEND MESSAGES ----------------
+
+document.getElementById("send-btn").addEventListener("click", sendTextMessage);
+document.getElementById("message-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") sendTextMessage();
+});
+
+async function sendTextMessage() {
+  const input = document.getElementById("message-input");
+  const content = input.value.trim();
+  if (!content || !state.activeChatId) return;
+  input.value = "";
+  await api(`/api/chats/${state.activeChatId}/messages`, { method: "POST", body: JSON.stringify({ content }) });
+}
+
+// ---------------- VOICE RECORDING ----------------
+
+let mediaRecorder = null;
+let audioChunks = [];
+
+document.getElementById("voice-btn").addEventListener("click", async () => {
+  const btn = document.getElementById("voice-btn");
+  if (!mediaRecorder || mediaRecorder.state === "inactive") {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaRecorder = new MediaRecorder(stream);
+      audioChunks = [];
+      mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
+      mediaRecorder.onstop = async () => {
+        const blob = new Blob(audioChunks, { type: "audio/webm" });
+        const formData = new FormData();
+        formData.append("file", blob, "voice.webm");
+        await fetch(`${API}/api/chats/${state.activeChatId}/messages/voice`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: formData,
+        });
+      };
+      mediaRecorder.start();
+      btn.classList.add("recording");
+    } catch {
+      alert("Нет доступа к микрофону");
+    }
+  } else {
+    mediaRecorder.stop();
+    btn.classList.remove("recording");
+  }
+});
+
+// ---------------- USER SEARCH / NEW CHAT ----------------
+
+const userSearchInput = document.getElementById("user-search");
+userSearchInput.addEventListener("input", async () => {
+  const q = userSearchInput.value.trim();
+  const box = document.getElementById("search-results");
+  if (!q) {
+    box.innerHTML = "";
+    return;
+  }
+  const users = await api(`/api/users/search?q=${encodeURIComponent(q)}`);
+  box.innerHTML = "";
+  users.forEach((u) => {
+    const div = document.createElement("div");
+    div.className = "search-result-item";
+    div.innerHTML = `${avatarHtml(u, "sm")} <span>${u.display_name} ${premiumStar(u)}</span>`;
+    div.addEventListener("click", async () => {
+      const res = await api(`/api/chats/dm/${u.id}`, { method: "POST" });
+      userSearchInput.value = "";
+      box.innerHTML = "";
+      await loadChats();
+      const chat = state.chats.find((c) => c.id === res.chat_id);
+      if (chat) openChat(chat);
+    });
+    box.appendChild(div);
+  });
+});
+
+document.getElementById("new-chat-btn").addEventListener("click", () => {
+  document.getElementById("group-modal").style.display = "flex";
+  state.selectedGroupMembers = [];
+  document.getElementById("group-selected").innerHTML = "";
+  document.getElementById("group-name").value = "";
+});
+
+document.getElementById("group-cancel").addEventListener("click", () => {
+  document.getElementById("group-modal").style.display = "none";
+});
+
+document.getElementById("group-member-search").addEventListener("input", async (e) => {
+  const q = e.target.value.trim();
+  const box = document.getElementById("group-member-results");
+  if (!q) {
+    box.innerHTML = "";
+    return;
+  }
+  const users = await api(`/api/users/search?q=${encodeURIComponent(q)}`);
+  box.innerHTML = "";
+  users.forEach((u) => {
+    const div = document.createElement("div");
+    div.className = "search-result-item";
+    div.innerHTML = `${avatarHtml(u, "sm")} <span>${u.display_name}</span>`;
+    div.addEventListener("click", () => {
+      if (!state.selectedGroupMembers.find((m) => m.id === u.id)) {
+        state.selectedGroupMembers.push(u);
+        renderSelectedMembers();
+      }
+    });
+    box.appendChild(div);
+  });
+});
+
+function renderSelectedMembers() {
+  const box = document.getElementById("group-selected");
+  box.innerHTML = "";
+  state.selectedGroupMembers.forEach((u) => {
+    const chip = document.createElement("span");
+    chip.className = "member-chip";
+    chip.textContent = u.display_name + " ✕";
+    chip.addEventListener("click", () => {
+      state.selectedGroupMembers = state.selectedGroupMembers.filter((m) => m.id !== u.id);
+      renderSelectedMembers();
+    });
+    box.appendChild(chip);
+  });
+}
+
+document.getElementById("group-create").addEventListener("click", async () => {
+  const name = document.getElementById("group-name").value.trim();
+  if (!name) return alert("Введите название группы");
+  const res = await api("/api/chats/group", {
+    method: "POST",
+    body: JSON.stringify({ name, member_ids: state.selectedGroupMembers.map((m) => m.id) }),
+  });
+  document.getElementById("group-modal").style.display = "none";
+  await loadChats();
+  const chat = state.chats.find((c) => c.id === res.chat_id);
+  if (chat) openChat(chat);
+});
+
+// ---------------- PROFILE PANEL ----------------
+
+async function openProfile(chat) {
+  const panel = document.getElementById("profile-panel");
+  panel.style.display = "block";
+  const content = document.getElementById("profile-content");
+  content.innerHTML = "Загрузка...";
+
+  if (chat.type === "dm" && chat.other_user) {
+    const u = chat.other_user;
+    const gifts = await api(`/api/users/${u.id}/gifts`);
+    content.innerHTML = `
+      <div class="profile-header">
+        ${avatarHtml(u)}
+        <div class="profile-name">${u.display_name} ${premiumStar(u)}</div>
+        <div class="profile-username">@${u.username}</div>
+      </div>
+      <div class="profile-section-title">Подарки</div>
+      <div class="gift-grid">${gifts.length ? gifts.map((g) => `<div class="gift-cell" title="${g.name}">${g.emoji}</div>`).join("") : '<span style="color:var(--text-dim); font-size:12px;">Пока нет подарков</span>'}</div>
+    `;
+  } else {
+    const members = await api(`/api/chats/${chat.id}/members`);
+    content.innerHTML = `
+      <div class="profile-header">
+        ${avatarHtml({ id: chat.id, display_name: chat.name })}
+        <div class="profile-name">${chat.name}</div>
+        <div class="profile-username">${members.length} участников</div>
+      </div>
+      <div class="profile-section-title">Участники</div>
+      ${members.map((m) => `<div class="member-row">${avatarHtml(m, "sm")} <span>${m.display_name} ${premiumStar(m)}</span><span class="member-role">${m.role === "owner" ? "владелец" : ""}</span></div>`).join("")}
+    `;
+  }
+}
+
+document.getElementById("close-profile").addEventListener("click", () => {
+  document.getElementById("profile-panel").style.display = "none";
+});
+
+// ---------------- INIT ----------------
+
+tryAutoLogin();
